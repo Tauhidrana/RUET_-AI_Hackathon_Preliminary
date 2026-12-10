@@ -276,6 +276,74 @@ class TestCompilerWithAMockedProvider:
         assert len(compiled) == 1
         assert attempts["n"] == 2
 
+    async def test_the_offline_compiler_is_used_when_the_llm_fails(self, monkeypatch):
+        """A provider outage must not turn every rule update into a 422."""
+        attempts = {"n": 0}
+
+        async def failing_call(client, rule_id, text):
+            attempts["n"] += 1
+            raise httpx.ReadTimeout("slow")
+
+        monkeypatch.setattr(compiler_module, "_call_llm", failing_call)
+        monkeypatch.setattr(compiler_module, "LLM_API_KEY", "test-key")
+        monkeypatch.setattr(compiler_module, "TOTAL_BUDGET_S", 6.5)
+        monkeypatch.setattr(compiler_module, "CALL_TIMEOUT_S", 5.0)
+
+        # The local compiler knows this text (it is a P-03 rule).
+        known_text = (
+            "If the customer has failed to log in 2 or more times in the 45 minutes "
+            "before this event, and their SIM was swapped 60 minutes ago or less, "
+            "hold it for the analysts as an account takeover, and keep checking the "
+            "rest."
+        )
+        ruleset = {
+            "version": "R-1",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-ATO-03",
+                    "priority": 20,
+                    "enabled": True,
+                    "text": known_text,
+                }
+            ],
+        }
+
+        compiled = await RuleCompiler().compile_ruleset(ruleset)
+        assert len(compiled) == 1
+        # The LLM was tried twice: the call and its one retry.
+        assert attempts["n"] == 2
+        # The offline compiler answered, so the ruleset still compiled.
+        assert compiled[0]["then"]["decision"] == "HOLD"
+        assert compiled[0]["then"]["reason"] == "ACCOUNT_TAKEOVER"
+
+    async def test_a_failed_llm_and_an_unknown_text_still_fail(self, monkeypatch):
+        """With no offline answer either, the rule still fails to compile."""
+
+        async def failing_call(client, rule_id, text):
+            raise httpx.ReadTimeout("slow")
+
+        monkeypatch.setattr(compiler_module, "_call_llm", failing_call)
+        monkeypatch.setattr(compiler_module, "LLM_API_KEY", "test-key")
+        monkeypatch.setattr(compiler_module, "TOTAL_BUDGET_S", 6.5)
+        monkeypatch.setattr(compiler_module, "CALL_TIMEOUT_S", 5.0)
+
+        ruleset = {
+            "version": "R-1",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-UNKNOWN",
+                    "priority": 10,
+                    "enabled": True,
+                    "text": "a rule text the offline compiler has never seen",
+                }
+            ],
+        }
+
+        with pytest.raises(CompilationError):
+            await RuleCompiler().compile_ruleset(ruleset)
+
 
 class TestJsonParsing:
     def test_a_plain_json_object_is_parsed(self):

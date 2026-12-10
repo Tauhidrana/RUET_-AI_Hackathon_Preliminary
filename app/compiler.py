@@ -468,7 +468,7 @@ async def _call_llm(client: httpx.AsyncClient, rule_id: str, text: str) -> dict:
 async def compile_rule(rule_id: str, text: str) -> dict:
     """Compile one rule text into a validated compiled rule.
 
-    Raises CompilationError when the rule cannot be compiled.
+    Raises CompilationError when the rule cannot be compiled at all.
     """
     if not LLM_API_KEY:
         # No LLM configured: fall back to the local compiler, so the service
@@ -487,7 +487,21 @@ async def compile_rule(rule_id: str, text: str) -> dict:
                 return validate_compiled_rule(payload)
             except (CompilationError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 if attempt >= 2 or TOTAL_BUDGET_S <= CALL_TIMEOUT_S * attempt:
-                    raise CompilationError(f"LLM call failed: {exc}") from exc
+                    # The LLM is unusable (timeout, 4xx, 5xx, bad JSON). Try
+                    # the offline compiler before giving up, so a provider
+                    # outage does not turn every rule update into a 422.
+                    from .local_compiler import compile_rule_locally
+
+                    try:
+                        fallback = compile_rule_locally(rule_id, text)
+                    except CompilationError:
+                        raise CompilationError(f"LLM call failed: {exc}") from exc
+                    logger.warning(
+                        "LLM call failed, used the offline compiler: "
+                        "status_or_error=%s",
+                        type(exc).__name__,
+                    )
+                    return fallback
                 # One retry, as long as the total budget allows it.
                 await asyncio.sleep(0)
 
