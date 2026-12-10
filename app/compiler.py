@@ -29,7 +29,6 @@ from .keywords import (
     BUILTIN_KEYWORDS,
     DECISIONS,
     FEATURE_KEYWORDS,
-    KEYWORD_PLAIN_MEANINGS,
     REASONS,
     keyword_table_markdown,
 )
@@ -422,7 +421,6 @@ async def compile_rule(rule_id: str, text: str) -> dict:
     timeout = httpx.Timeout(CALL_TIMEOUT_S, connect=min(CALL_TIMEOUT_S, 3.0))
     async with httpx.AsyncClient(timeout=timeout) as client:
         attempt = 0
-        last_error: Exception | None = None
         while True:
             attempt += 1
             try:
@@ -431,7 +429,6 @@ async def compile_rule(rule_id: str, text: str) -> dict:
             except CompilationError:
                 raise
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                last_error = exc
                 if attempt >= 2 or TOTAL_BUDGET_S <= CALL_TIMEOUT_S * attempt:
                     raise CompilationError(f"LLM call failed: {exc}") from exc
                 # One retry, as long as the total budget allows it.

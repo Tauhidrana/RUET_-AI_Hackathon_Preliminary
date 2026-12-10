@@ -10,11 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import pytest
-
 from app.features import REGISTRY, compute_features
-
-from conftest import BASE_TS
 
 
 def make_event(event_type: str, ts: str, **fields) -> dict:

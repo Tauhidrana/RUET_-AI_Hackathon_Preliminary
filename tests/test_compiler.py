@@ -5,9 +5,6 @@ between Night Watch and the provider.
 
 from __future__ import annotations
 
-import asyncio
-import json
-
 import httpx
 import pytest
 
