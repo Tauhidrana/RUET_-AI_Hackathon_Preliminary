@@ -26,12 +26,6 @@ from .session import SessionStore
 from .validation import (
     INVALID_FIELD,
     MALFORMED_JSON,
-    MISSING_FIELD,
-    UNKNOWN_SESSION,
-    UNKNOWN_TYPE,
-    ValidationError,
-    validate_envelope,
-    validate_event_fields,
 )
 
 logger = logging.getLogger("nightwatch")
@@ -67,27 +61,9 @@ async def decide(request: Request) -> JSONResponse:
         if not isinstance(event, dict):
             return _error(MALFORMED_JSON)
 
-        # Envelope and per-type fields.
-        try:
-            validate_envelope(event)
-            validate_event_fields(event)
-        except ValidationError as exc:
-            return _error(exc.code, exc.status)
-
-        session_id = event["session_id"]
-        session = STORE.get(session_id)
-
-        # The night must exist: SESSION_START must have been processed.
-        if session is None or not session.started:
-            if session is None and event["seq"] == 1:
-                # A brand new night: it is created by the SESSION_START itself.
-                session = STORE.get_or_create(session_id)
-            else:
-                return _error(UNKNOWN_SESSION)
-
-        # The accounts of the night are known only after SESSION_START; the
-        # session checks them when the event is submitted.
-
+        # The store validates the envelope, the per-type fields and the
+        # accounts of the night, and puts the event in its right place in the
+        # order of the night.
         status, body = await STORE.submit(event)
         return JSONResponse(status_code=status, content=body)
 

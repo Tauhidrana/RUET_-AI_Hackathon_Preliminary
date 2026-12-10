@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
 
 import pytest
 
@@ -778,6 +779,50 @@ class TestIdempotencyAndSequencing:
         status, body = await store.submit(transfer(seq=2, amount=100))
         assert status == 409
         assert body == {"error": "STALE_SEQ"}
+
+    @pytest.mark.asyncio
+    async def test_a_run_of_missing_seqs_is_given_up_in_one_gap_timeout(self):
+        """The gap timer runs from the moment the gap was first detected.
+
+        A run of missing seqs must not cost one timeout each: the night has
+        to answer every request well inside the 8-second budget.
+        """
+        store, _ = make_store()
+        await start_night(store, gap_ms=1500)
+
+        started = time.monotonic()
+        status, body = await store.submit(transfer(seq=10, amount=100))
+        elapsed = time.monotonic() - started
+
+        assert status == 200
+        assert body["decision"] == "APPROVE"
+        # seqs 2 to 9 were given up in a single gap timeout.
+        assert elapsed < 4.0
+        assert sorted(store.get("S-1")._skipped) == [2, 3, 4, 5, 6, 7, 8, 9]
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_event_does_not_take_its_seq(self):
+        """An invalid event changes no state and does not take its seq's turn."""
+        store, _ = make_store()
+        await start_night(store, gap_ms=200)
+
+        # seq 2 carries an impossible amount: it is rejected.
+        bad = transfer(seq=2, amount=True)
+        status, body = await store.submit(bad)
+        assert status == 400
+        assert body == {"error": "INVALID_FIELD"}
+
+        # seq 2 is still free: a valid event may take it later.
+        status, body = await store.submit(transfer(seq=2, amount=100))
+        assert status == 200
+        assert body["decision"] == "APPROVE"
+
+    @pytest.mark.asyncio
+    async def test_a_session_without_a_session_start_is_unknown(self):
+        store, _ = make_store()
+        status, body = await store.submit(transfer(seq=1, amount=100))
+        assert status == 400
+        assert body == {"error": "UNKNOWN_SESSION"}
 
     @pytest.mark.asyncio
     async def test_out_of_order_events_are_processed_in_seq_order(self):

@@ -39,6 +39,8 @@ from .validation import (
     UNKNOWN_SESSION,
     ValidationError,
     validate_accounts_known,
+    validate_envelope,
+    validate_event_fields,
 )
 
 # How long a request may wait for its turn before we give up on the night.
@@ -176,7 +178,10 @@ class Session:
                     self._gap_detected_at = None
                 elif self._pending:
                     # A gap: later seqs are pending, so wait for the missing
-                    # one until the gap timeout expires.
+                    # one until the gap timeout expires. The timer runs from
+                    # the moment the gap was first detected and does not
+                    # restart while the same gap continues, so a run of
+                    # missing seqs is given up in one go.
                     if self._gap_detected_at is None:
                         self._gap_detected_at = time.monotonic()
                     deadline = self._gap_detected_at + self.state.gap_timeout_ms / 1000.0
@@ -186,7 +191,6 @@ class Session:
                         # A late copy of it later gets 409 STALE_SEQ.
                         self._skipped.add(self._next_seq)
                         self._next_seq += 1
-                        self._gap_detected_at = None
                         continue
                     wait_for = remaining
                 else:
@@ -194,13 +198,14 @@ class Session:
 
             if event is None:
                 # Nothing to do right now: wait for work, or for the gap
-                # timeout to expire.
+                # timeout to expire. The wait is bounded so that a lost
+                # wake-up can never stall the night.
                 self._wake.clear()
                 try:
                     if wait_for is None:
                         await asyncio.wait_for(self._wake.wait(), timeout=0.05)
                     else:
-                        await asyncio.wait_for(self._wake.wait(), timeout=wait_for)
+                        await asyncio.wait_for(self._wake.wait(), timeout=min(wait_for, 0.05))
                 except asyncio.TimeoutError:
                     pass
                 continue
@@ -333,7 +338,18 @@ class SessionStore:
         return session
 
     async def submit(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Route an event to its session and wait for the response."""
+        """Route an event to its session and wait for the response.
+
+        The envelope and the per-type fields are validated here, so every
+        entry point into the service behaves the same way. An invalid event
+        changes no state, is not stored and does not take its seq's turn.
+        """
+        try:
+            validate_envelope(event)
+            validate_event_fields(event)
+        except ValidationError as exc:
+            return exc.status, {"error": exc.code}
+
         session_id = event["session_id"]
         seq = event["seq"]
 
@@ -345,7 +361,14 @@ class SessionStore:
             if seq != 1:
                 # No SESSION_START has happened for this session_id.
                 return 400, {"error": UNKNOWN_SESSION}
+            if event["type"] != "SESSION_START":
+                # seq 1 is always the SESSION_START of the night.
+                return 400, {"error": UNKNOWN_SESSION}
             session = self.get_or_create(session_id)
+        elif not session.started:
+            # The session exists but its SESSION_START has not been processed
+            # yet: the night does not exist.
+            return 400, {"error": UNKNOWN_SESSION}
 
         # Start compiling a ruleset as soon as it arrives, before its turn in
         # the sequence.
