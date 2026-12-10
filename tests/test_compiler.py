@@ -5,6 +5,8 @@ between Night Watch and the provider.
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -299,7 +301,7 @@ class TestJsonParsing:
 
 class TestRequestShape:
     def test_the_anthropic_request_carries_the_system_prompt(self, monkeypatch):
-        monkeypatch.setattr(compiler_module, "LLM_PROVIDER", "anthropic")
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "anthropic")
         request = compiler_module._build_request("R-1", "some text")
         assert request["system"] == compiler_module.SYSTEM_PROMPT
         assert request["temperature"] == 0
@@ -307,11 +309,51 @@ class TestRequestShape:
         assert "some text" in request["messages"][0]["content"]
 
     def test_the_anthropic_response_is_extracted(self, monkeypatch):
-        monkeypatch.setattr(compiler_module, "LLM_PROVIDER", "anthropic")
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "anthropic")
         payload = {"content": [{"type": "text", "text": '{"id": "R-1"}'}]}
         assert compiler_module._extract_text(payload) == '{"id": "R-1"}'
 
     def test_the_openai_response_is_extracted(self, monkeypatch):
-        monkeypatch.setattr(compiler_module, "LLM_PROVIDER", "openai")
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "openai")
         payload = {"choices": [{"message": {"content": '{"id": "R-1"}'}}]}
         assert compiler_module._extract_text(payload) == '{"id": "R-1"}'
+
+    def test_the_openai_response_accepts_content_parts(self, monkeypatch):
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "openai")
+        payload = {"choices": [{"message": {"content": [{"type": "text", "text": '{"id": "R-1"}'}]}}]}
+        assert compiler_module._extract_text(payload) == '{"id": "R-1"}'
+
+    def test_the_openai_request_carries_the_system_prompt(self, monkeypatch):
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "openai")
+        request = compiler_module._build_request("R-1", "some text")
+        assert request["messages"][0]["role"] == "system"
+        assert request["messages"][0]["content"] == compiler_module.SYSTEM_PROMPT
+        assert request["temperature"] == 0
+
+    def test_the_url_follows_the_api_style(self, monkeypatch):
+        """openai posts to {base}/chat/completions, anthropic to {base}/v1/messages."""
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "openai")
+        monkeypatch.setattr(compiler_module, "LLM_BASE_URL", "https://example.test/api/v1")
+        seen = {}
+        async def fake_post(url, **kwargs):
+            seen["url"] = url
+            seen["headers"] = kwargs.get("headers", {})
+
+            class FakeResponse:
+                status_code = 200
+                def json(self):
+                    if compiler_module.LLM_API_STYLE == "anthropic":
+                        return {"content": [{"type": "text", "text": '{"id": "R-1"}'}]}
+                    return {"choices": [{"message": {"content": '{"id": "R-1"}'}}]}
+            return FakeResponse()
+        class FakeClient:
+            post = staticmethod(fake_post)
+        asyncio.run(compiler_module._call_llm(FakeClient(), "R-1", "text"))
+        assert seen["url"] == "https://example.test/api/v1/chat/completions"
+        assert seen["headers"]["authorization"] == f"Bearer {compiler_module.LLM_API_KEY}"
+
+        monkeypatch.setattr(compiler_module, "LLM_API_STYLE", "anthropic")
+        asyncio.run(compiler_module._call_llm(FakeClient(), "R-1", "text"))
+        assert seen["url"] == "https://example.test/api/v1/v1/messages"
+        assert seen["headers"]["x-api-key"] == compiler_module.LLM_API_KEY
+        assert seen["headers"]["anthropic-version"] == "2023-06-01"

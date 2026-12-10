@@ -27,3 +27,6 @@ htmlcov/
 
 # The companion files of the contest are not part of the service.
 docs/
+
+# Scratch space for local checks (PDF text, harnesses, server logs).
+.tmp_extract/

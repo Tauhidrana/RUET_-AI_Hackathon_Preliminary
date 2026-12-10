@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from typing import Any
 
@@ -36,13 +37,46 @@ from .rules import OPERATORS
 
 # --- Configuration ------------------------------------------------------------
 
-LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "anthropic").strip().lower()
+logger = logging.getLogger("nightwatch.compiler")
+
+
+def _load_dotenv() -> None:
+    """Load a local .env file, if python-dotenv is installed.
+
+    Real environment variables always win: the Render service sets the key as
+    a secret and never ships a .env file.
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    try:
+        load_dotenv(override=False)
+    except OSError:
+        # A malformed or unreadable .env must never stop the service.
+        pass
+
+
+_load_dotenv()
+
+# "openai" posts to {LLM_BASE_URL}/chat/completions with a bearer token.
+# "anthropic" posts to {LLM_BASE_URL}/v1/messages with an x-api-key header.
+LLM_API_STYLE = os.environ.get("LLM_API_STYLE", "").strip().lower()
+if not LLM_API_STYLE:
+    # Backwards compatibility: the older LLM_PROVIDER variable.
+    LLM_API_STYLE = os.environ.get("LLM_PROVIDER", "anthropic").strip().lower()
+if LLM_API_STYLE in ("claude", "google", "gemini"):
+    # Google Gemini's OpenAI-compatible route speaks the openai shape.
+    LLM_API_STYLE = "openai"
+
 LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-4-5").strip()
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.environ.get(
     "LLM_BASE_URL",
-    "https://api.anthropic.com/v1/messages",
-).strip()
+    "https://api.anthropic.com",
+).strip().rstrip("/")
+
+LLM_PROVIDER = LLM_API_STYLE  # kept for callers that still read the old name
 
 # Per-call timeout and the total budget for one rule (one retry allowed).
 CALL_TIMEOUT_S = float(os.environ.get("LLM_CALL_TIMEOUT_S", "5.0"))
@@ -333,7 +367,7 @@ def validate_compiled_rule(rule: Any) -> dict:
 
 
 def _build_request(rule_id: str, text: str) -> dict:
-    if LLM_PROVIDER in ("anthropic", "claude"):
+    if LLM_API_STYLE == "anthropic":
         return {
             "model": LLM_MODEL,
             "max_tokens": MAX_TOKENS,
@@ -348,7 +382,6 @@ def _build_request(rule_id: str, text: str) -> dict:
         "model": LLM_MODEL,
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
-        "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": USER_PROMPT_TEMPLATE.format(rule_id=rule_id, text=text)},
@@ -357,14 +390,22 @@ def _build_request(rule_id: str, text: str) -> dict:
 
 
 def _extract_text(payload: dict) -> str:
-    if LLM_PROVIDER in ("anthropic", "claude"):
+    if LLM_API_STYLE == "anthropic":
         parts = payload.get("content") or []
         return "".join(part.get("text", "") for part in parts if isinstance(part, dict))
     choices = payload.get("choices") or []
     if not choices:
         raise CompilationError("LLM returned no choices")
     message = choices[0].get("message") or {}
-    return message.get("content") or ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    # Some OpenAI-compatible gateways answer with a list of content parts.
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
+    return ""
 
 
 def _parse_json_object(text: str) -> dict:
@@ -394,14 +435,32 @@ def _parse_json_object(text: str) -> dict:
 async def _call_llm(client: httpx.AsyncClient, rule_id: str, text: str) -> dict:
     request = _build_request(rule_id, text)
     headers = {"content-type": "application/json"}
-    if LLM_PROVIDER in ("anthropic", "claude"):
+    if LLM_API_STYLE == "anthropic":
+        url = f"{LLM_BASE_URL}/v1/messages"
         headers["x-api-key"] = LLM_API_KEY
         headers["anthropic-version"] = "2023-06-01"
     else:
+        url = f"{LLM_BASE_URL}/chat/completions"
         headers["authorization"] = f"Bearer {LLM_API_KEY}"
 
-    response = await client.post(LLM_BASE_URL, json=request, headers=headers)
-    response.raise_for_status()
+    try:
+        response = await client.post(url, json=request, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise CompilationError("LLM call timed out") from exc
+    except httpx.HTTPError as exc:
+        # Never log the headers or the key: only the transport error type.
+        raise CompilationError(f"LLM transport error: {type(exc).__name__}") from exc
+
+    if response.status_code >= 400:
+        # Log the status code only, never the body (it can echo the key).
+        logger.warning(
+            "LLM call failed: status=%s style=%s model=%s",
+            response.status_code,
+            LLM_API_STYLE,
+            LLM_MODEL,
+        )
+        raise CompilationError(f"LLM returned HTTP {response.status_code}")
+
     payload = response.json()
     return _parse_json_object(_extract_text(payload))
 
@@ -426,9 +485,7 @@ async def compile_rule(rule_id: str, text: str) -> dict:
             try:
                 payload = await _call_llm(client, rule_id, text)
                 return validate_compiled_rule(payload)
-            except CompilationError:
-                raise
-            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            except (CompilationError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 if attempt >= 2 or TOTAL_BUDGET_S <= CALL_TIMEOUT_S * attempt:
                     raise CompilationError(f"LLM call failed: {exc}") from exc
                 # One retry, as long as the total budget allows it.

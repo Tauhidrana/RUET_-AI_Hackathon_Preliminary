@@ -43,13 +43,14 @@ curl -s localhost:8000/health
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `LLM_API_KEY` | The API key of the runtime LLM that compiles the rules. Never commit it. | (empty) |
-| `LLM_PROVIDER` | `anthropic` or `openai` (any OpenAI-compatible API). | `anthropic` |
+| `LLM_API_STYLE` | `openai` or `anthropic`. Decides the endpoint path and the auth header. | `anthropic` |
 | `LLM_MODEL` | The model that compiles a rule text. | `claude-sonnet-4-5` |
-| `LLM_BASE_URL` | The endpoint of the provider. | `https://api.anthropic.com/v1/messages` |
+| `LLM_BASE_URL` | The **base** URL of the provider. The style adds the path: `openai` posts to `{base}/chat/completions` with `Authorization: Bearer`, `anthropic` posts to `{base}/v1/messages` with `x-api-key`. | `https://api.anthropic.com` |
 | `LLM_CALL_TIMEOUT_S` | The timeout of one LLM call. | `5.0` |
 | `LLM_TOTAL_BUDGET_S` | The total budget of one rule (one retry at most). | `6.5` |
 
-Copy `.env.example` to `.env` for a local run. **Without `LLM_API_KEY` the
+Copy `.env.example` to `.env` for a local run (the `.env` file is gitignored).
+**Without `LLM_API_KEY` the
 service falls back to `app/local_compiler.py`**, a small deterministic compiler
 that knows the rule texts of the companion file, so the API stays usable end
 to end offline. A rule text the local compiler does not know is a

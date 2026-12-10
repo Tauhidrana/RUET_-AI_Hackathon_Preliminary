@@ -14,9 +14,13 @@ services:
       # committed: set it in the Render dashboard (sync: false).
       - key: LLM_API_KEY
         sync: false
-      - key: LLM_PROVIDER
-        value: anthropic
+      # openai -> POST {LLM_BASE_URL}/chat/completions with a bearer token.
+      # anthropic -> POST {LLM_BASE_URL}/v1/messages with an x-api-key header.
+      - key: LLM_API_STYLE
+        value: openai
       - key: LLM_MODEL
-        value: claude-sonnet-4-5
+        value: gemini-3.8-flash
+      - key: LLM_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta/openai
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
